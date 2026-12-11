@@ -34,6 +34,7 @@ import argparse
 import csv
 import datetime as dt
 import gzip
+import http.client
 import os
 import random
 import sys
@@ -50,13 +51,14 @@ MOCK_TABLE = "sitemap_urls_MOCK"
 INDEX_URL = "https://www.deepdyve.com/sitemaps/sitemap_index.xml"
 SECRET_FILE = Path.home() / ".config" / "deepdyve" / "sitemap-secret"
 NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
-FIELDS = ["snapshot_date", "url", "lastmod", "sitemap_file", "is_mock"]
+FIELDS = ["snapshot_date", "url", "lastmod", "sitemap_file", "is_mock", "files_in_index"]
 SCHEMA = [
     ("snapshot_date", "DATE"),
     ("url", "STRING"),
     ("lastmod", "STRING"),  # kept as published: formats vary and some entries have none
     ("sitemap_file", "STRING"),
     ("is_mock", "BOOLEAN"),
+    ("files_in_index", "INTEGER"),
 ]
 
 MOCK_BANNER = (
@@ -79,15 +81,27 @@ def read_secret() -> str:
     return secret
 
 
-def fetch(url: str, secret: str) -> bytes:
-    req = urllib.request.Request(url, headers={"x-seo-audit": secret, "User-Agent": "deepdyve-seo-audit/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            body = resp.read()
-    except urllib.error.HTTPError as e:
-        # Never echo request headers; the status code is enough to diagnose.
-        sys.exit(f"HTTP {e.code} fetching {url}. If 403, the Cloudflare rule is not live or the secret is wrong.")
-    if body[:2] == b"\x1f\x8b" or url.endswith(".gz"):
+def fetch(url: str, secret: str, tries: int = 3) -> bytes:
+    """Fetch with retries: large sitemap files can be slow or drop the connection."""
+    req = urllib.request.Request(url, headers={"x-seo-audit": secret, "User-Agent": "deepdyve-seo-audit/1.0",
+                                          "Accept-Encoding": "gzip"})
+    for attempt in range(1, tries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                body = resp.read()
+            break
+        except urllib.error.HTTPError as e:
+            # Never echo request headers; the status code is enough to diagnose.
+            if e.code == 403:
+                sys.exit(f"HTTP 403 fetching {url}. The Cloudflare rule is not live or the secret is wrong.")
+            error = f"HTTP {e.code}"
+        except (OSError, http.client.HTTPException) as e:  # timeouts, resets, truncated bodies
+            error = type(e).__name__
+        print(f"  {url}: {error} (attempt {attempt}/{tries})", file=sys.stderr, flush=True)
+        if attempt == tries:
+            raise RuntimeError(error)
+        time.sleep(10 * attempt)
+    if body[:2] == b"\x1f\x8b":
         body = gzip.decompress(body)
     return body
 
@@ -106,20 +120,26 @@ def parse(xml_bytes: bytes):
     return kind, items
 
 
-def live_rows(snapshot: dt.date, delay: float):
+def live_rows(snapshot: dt.date, delay: float, max_files: int | None = None):
     secret = read_secret()
     kind, items = parse(fetch(INDEX_URL, secret))
     files = [loc for loc, _ in items] if kind == "index" else [INDEX_URL]
     print(f"Index lists {len(files)} sitemap file(s).", file=sys.stderr)
-    for i, f in enumerate(files, 1):
-        k, urls = parse(fetch(f, secret))
+    # Newest "new/" files first: the older "interim/" files are the ones that time out.
+    ordered = sorted(files, key=lambda u: ("/new/" in u, u), reverse=True)[:max_files]
+    for i, f in enumerate(ordered, 1):
+        try:
+            k, urls = parse(fetch(f, secret))
+        except (RuntimeError, ET.ParseError) as e:
+            print(f"  [{i}/{len(files)}] SKIPPED {f}: {e}", file=sys.stderr, flush=True)
+            continue
         if k == "index":  # nested index: not expected, flag rather than guess
             print(f"  warning: {f} is itself an index; skipped", file=sys.stderr)
             continue
         print(f"  [{i}/{len(files)}] {f}: {len(urls):,} URLs", file=sys.stderr)
         for loc, lastmod in urls:
             yield {"snapshot_date": snapshot.isoformat(), "url": loc, "lastmod": lastmod,
-                   "sitemap_file": f, "is_mock": False}
+                   "sitemap_file": f, "is_mock": False, "files_in_index": len(files)}
         time.sleep(delay)  # be polite; the site is the client's production
 
 
@@ -140,6 +160,7 @@ def mock_rows(snapshot: dt.date, n: int):
             "lastmod": lastmod,
             "sitemap_file": f"https://mock.invalid/sitemaps/mock_sitemap_{i // 50000 + 1}.xml",
             "is_mock": True,
+            "files_in_index": n // 50000 + 1,
         }
 
 
@@ -191,6 +212,7 @@ def main() -> None:
     ap.add_argument("--load", action="store_true", help="load into BigQuery (mock goes to sitemap_urls_MOCK)")
     ap.add_argument("--out", type=Path, help="CSV path (default: scratch file in the current directory)")
     ap.add_argument("--mock-rows", type=int, default=2000, help="number of fake rows (default 2000)")
+    ap.add_argument("--max-files", type=int, help="fetch only the first N files, newest first (partial snapshot)")
     ap.add_argument("--delay", type=float, default=1.0, help="seconds between sitemap files (live)")
     args = ap.parse_args()
 
@@ -200,7 +222,7 @@ def main() -> None:
         rows, table = mock_rows(today, args.mock_rows), MOCK_TABLE
         out = args.out or Path(f"sitemap_urls_MOCK_{today}.csv")
     else:
-        rows, table = live_rows(today, args.delay), REAL_TABLE
+        rows, table = live_rows(today, args.delay, args.max_files), REAL_TABLE
         out = args.out or Path(f"sitemap_urls_{today}.csv")
 
     n = write_csv(rows, out)

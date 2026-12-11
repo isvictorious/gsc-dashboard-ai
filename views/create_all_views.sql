@@ -854,3 +854,47 @@ FROM still s
 JOIN cohort_sizes z ON s.cohort_w = z.cohort_w
 CROSS JOIN bounds bd
 ;
+
+-- ============================================================================
+-- View 14: Sitemap vs Search
+-- Of the URLs in the latest sitemap snapshot (scripts/load_sitemaps.py), how many
+-- verified Googlebot requested and how many earned an impression in the last 28
+-- days, per first path segment. Matched on path with the query string removed.
+-- Not an indexed count: a page can be indexed and never shown.
+-- ============================================================================
+CREATE OR REPLACE VIEW `deepdyve-491623.searchconsole.v_sitemap_funnel` AS
+WITH latest AS (
+    SELECT * FROM `deepdyve-491623.searchconsole.sitemap_urls`
+    WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM `deepdyve-491623.searchconsole.sitemap_urls`)
+),
+submitted AS (
+    SELECT DISTINCT REGEXP_EXTRACT(url, r'https?://[^/]+([^?#]*)') AS url_path FROM latest
+),
+crawled AS (
+    SELECT DISTINCT SPLIT(url_path, '?')[OFFSET(0)] AS url_path
+    FROM `deepdyve-491623.searchconsole.v_crawl_health`
+    WHERE is_verified_googlebot AND data_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 28 DAY)
+),
+shown AS (
+    SELECT DISTINCT REGEXP_EXTRACT(url, r'https?://[^/]+([^?#]*)') AS url_path
+    FROM `deepdyve-491623.searchconsole.searchdata_url_impression`
+    WHERE data_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 28 DAY)
+),
+files AS (
+    SELECT MAX(snapshot_date) AS snapshot_date, COUNT(DISTINCT sitemap_file) AS files_loaded,
+           MAX(files_in_index) AS files_in_index
+    FROM latest
+)
+SELECT
+    IFNULL(REGEXP_EXTRACT(s.url_path, r'^(/[^/]*)'), '/') AS section,
+    COUNT(*) AS submitted,
+    COUNTIF(c.url_path IS NOT NULL) AS crawled,
+    COUNTIF(g.url_path IS NOT NULL) AS shown,
+    ANY_VALUE(f.snapshot_date) AS snapshot_date,
+    ANY_VALUE(f.files_loaded) AS files_loaded,
+    ANY_VALUE(f.files_in_index) AS files_in_index
+FROM submitted s
+LEFT JOIN crawled c USING (url_path)
+LEFT JOIN shown g USING (url_path)
+CROSS JOIN files f
+GROUP BY section;

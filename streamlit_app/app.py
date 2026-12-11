@@ -109,6 +109,9 @@ REPORTS = [
     "11 — URL Churn",
     "12 — Dropped vs Retained",
     "13 — Crawl Waste",
+    "14 — Sitemap vs Search",
+    "15 — Competitor Visibility (MOCK)",
+    "16 — Growth Opportunities (MOCK)",
 ]
 
 
@@ -1918,6 +1921,190 @@ def crawl_waste_tab():
     csv_download(week, "crawl_waste_7d.csv", "Download last 7 days (CSV)", "dl_waste")
 
 
+@st.cache_data(ttl=300)
+def load_sitemap_funnel() -> pd.DataFrame:
+    return get_bq_client().query(
+        f"SELECT * FROM `{PROJECT}.{DATASET}.v_sitemap_funnel` ORDER BY submitted DESC"
+    ).to_dataframe()
+
+
+def sitemap_funnel_tab():
+    from google.api_core.exceptions import NotFound
+    try:
+        df = load_sitemap_funnel()
+    except NotFound:
+        st.markdown('<div class="page-title">Sitemap vs Search — Submitted, Crawled, Shown</div>', unsafe_allow_html=True)
+        wait = "Waiting for data"
+        scorecards([("URLs in sitemaps", wait, None), ("Crawled by Googlebot (28d)", wait, None),
+                    ("Shown in search (28d)", wait, None)])
+        simple_table("By section", ["Section", "In sitemaps", "Crawled", "Shown", "Crawled %", "Shown %"], [[wait] * 6])
+        st.info("The sitemap snapshot is still downloading. Refresh once it has loaded.")
+        return
+    if df.empty:
+        st.info("No sitemap snapshot loaded yet.")
+        return
+    first = df.iloc[0]
+    st.markdown(
+        '<div class="page-title">Sitemap vs Search — Submitted, Crawled, Shown</div>'
+        '<div class="page-sub">Of the URLs DeepDyve submits in its sitemaps, how many Google crawled and showed in the last 28 days.</div>',
+        unsafe_allow_html=True,
+    )
+    if first.files_loaded < first.files_in_index:
+        st.warning(f"Partial: {int(first.files_loaded)} of {int(first.files_in_index)} sitemap files loaded. "
+                   "Totals below cover only those files.")
+    sub, crawled, shown = int(df.submitted.sum()), int(df.crawled.sum()), int(df.shown.sum())
+    scorecards([
+        ("URLs in sitemaps", f"{sub:,}", None),
+        ("Crawled by Googlebot (28d)", f"{crawled:,} ({crawled / sub:.1%})", None),
+        ("Shown in search (28d)", f"{shown:,} ({shown / sub:.1%})", None),
+    ])
+    st.markdown(
+        '<div class="action-box"><div class="label">How to read this</div>'
+        f"<p>Sitemap snapshot: {first.snapshot_date}. <b>Crawled</b> = verified Googlebot requested the URL (Cloudflare logs). "
+        "<b>Shown</b> = the URL had at least one impression (Search Console). <b>Shown is not the same as indexed</b>: "
+        "a page can be indexed and never shown. This report has no indexed count.</p></div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="action-box"><div class="label">How to use this</div>'
+        "<p>It splits the problem in two. <b>In sitemaps but not crawled:</b> Google is not reaching the page, so look at internal links and which URLs we submit. <b>Crawled but not shown:</b> Google reaches the page but it earns no impressions, so look at page content, duplication and whether anyone searches for the topic. Re-running over time shows whether a change moved either number.</p></div>",
+        unsafe_allow_html=True,
+    )
+    simple_table(
+        "By section",
+        ["Section", "In sitemaps", "Crawled", "Shown", "Crawled %", "Shown %"],
+        [[r.section, f"{r.submitted:,}", f"{r.crawled:,}", f"{r.shown:,}",
+          f"{r.crawled / r.submitted:.1%}", f"{r.shown / r.submitted:.1%}"] for r in df.itertuples()],
+    )
+    csv_download(df, "sitemap_vs_search.csv", "Download (CSV)", "dl_sitemap")
+
+
+def competitor_mock_tab():
+    """FAKE numbers, fixed seed: layout only until scripts/load_competitors.py has run live."""
+    import random
+    rng = random.Random(23)
+    st.markdown(
+        '<div style="background:#7a1f1f;color:#fff;padding:14px 18px;border-radius:8px;font-weight:600;margin-bottom:14px">'
+        "MOCK DATA. Every number on this page is FAKE and only shows the layout. None of it describes any real site."
+        "</div>"
+        '<div class="page-title">Competitor Visibility (MOCK)</div>'
+        '<div class="page-sub">Are other online research libraries still ranking at scale, and where do they beat us?</div>'
+        '<div class="action-box"><div class="label">Why this page shows mock data</div>'
+        "<p>This is mock data to demonstrate what the competitor report will show before we spend on real data. "
+        "The numbers are made up. The domain names are the sites we plan to compare.</p>"
+        "<p><b>The business question:</b> DeepDyve has a very large library of research-paper URLs and wants more of them "
+        "found in Google. Before investing more in getting pages indexed, we want to know whether similar libraries "
+        "are still succeeding with that approach.</p></div>",
+        unsafe_allow_html=True,
+    )
+    simple_table(
+        "What we will compare, and what we would do about it",
+        ["Metric", "What it tells us", "Possible action"],
+        [["Pages ranking", "Whether a library gets many of its pages into results",
+          "If others do and we do not, compare their page templates and internal links with ours"],
+         ["Monthly trend in ranking keywords", "Whether the drop is ours alone or across this kind of site",
+          "If everyone is falling, shift effort from page volume to chosen topics"],
+         ["Top 10 keywords", "How much of the ranking is where people actually click",
+          "Improve titles and content on pages ranking just outside the top 10"],
+         ["Keyword gap", "Searches they appear for and we do not",
+          "Check whether we hold a matching paper; if so, make sure it is in the sitemap and linked"]],
+    )
+    st.markdown(
+        '<div class="action-box"><div class="label">Source and how to read it</div>'
+        "<p>The real version uses <b>DataForSEO</b>, a paid service that records Google results for a large set of keywords. Positions, monthly searches and traffic are its estimates, not figures from Google or from the other sites.</p></div>",
+        unsafe_allow_html=True,
+    )
+    domains = ["deepdyve.com", "researchgate.net", "sci-hub.se", "academia.edu"]
+    months = pd.date_range("2025-12-01", periods=13, freq="MS")
+    trend, rows = {}, []
+    for d, start in zip(domains, [60000, 4000000, 300000, 2500000]):
+        series = [start]
+        for _ in months[1:]:
+            series.append(int(series[-1] * rng.uniform(0.88, 1.04)))
+        trend[d] = [v / start * 100 for v in series]
+        rows.append([d, f"{int(series[-1] * rng.uniform(0.3, 1.5)):,}", f"{series[-1]:,}", f"{int(series[-1] * rng.uniform(0.04, 0.2)):,}",
+                     f"{int(series[-1] * rng.uniform(0.2, 0.5)):,}", f"{series[-1] / start - 1:+.0%}"])
+    st.markdown(
+        '<div class="action-box"><div class="label">How to read this</div>'
+        "<p>Figures are DataForSEO's <b>estimates</b> for Google US in English. <b>Pages ranking</b> is the number of pages "
+        "found ranking for at least one tracked keyword. It is <b>not</b> Google's indexed-page count, which is only visible "
+        "to each site's owner.</p></div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        '<div class="action-box"><div class="label">How to use: scale and clicks</div>'
+        "<p><b>Pages ranking</b> alone does not mean visitors. Read it with <b>estimated monthly visits</b> and <b>top 10 keywords</b>: many pages with few visits means that library's scale is not paying off.</p></div>",
+        unsafe_allow_html=True,
+    )
+    simple_table("Today vs 12 months ago (MOCK)",
+                 ["Domain", "Est. monthly visits", "Ranking keywords", "Top 10 keywords", "Pages ranking", "12-month change"], rows)
+    st.markdown(
+        '<div class="action-box"><div class="label">How to use: is the drop only ours?</div>'
+        "<p>DataForSEO keeps monthly history for each domain, ours included. If only our line falls, the cause is likely specific to our site. If all fall together, it points to a change affecting this kind of site. It suggests where to look; it does not prove a cause.</p></div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown("**Ranking keywords by month, first month = 100 (MOCK)**")
+    st.line_chart(pd.DataFrame(trend, index=months))
+    st.markdown(
+        '<div class="action-box"><div class="label">How to use: keyword gap</div>'
+        "<p>Decide whether a search is worth competing for: are there enough monthly searches, and how high does the competitor rank? Then open their ranking page, check whether we hold a matching paper, and if so make sure it is in the sitemap and linked.</p></div>",
+        unsafe_allow_html=True,
+    )
+    gap = []
+    for i in range(1, 11):
+        d = rng.choice(domains[1:])
+        gap.append([f"mock keyword {i}", f"{rng.randint(200, 9000):,}", d, rng.randint(1, 10), f"{d}/mock-page-{i}"])
+    simple_table("Keywords competitors rank for and we do not (MOCK)",
+                 ["Keyword", "Monthly searches", "Competitor", "Their position", "Their ranking page"], gap)
+    st.markdown(
+        '<div class="action-box"><div class="label">How to use: why does their page rank?</div>'
+        "<p>Pick a keyword and compare their page with our closest page. Differences are <b>candidates to test</b>, not proof of why Google ranks them. This needs extra page and backlink checks that are not built or priced yet.</p></div>",
+        unsafe_allow_html=True,
+    )
+    pick = st.selectbox("Keyword to compare (MOCK)", [g[0] for g in gap], index=4)
+    theirs = gap[[g[0] for g in gap].index(pick)]
+    simple_table(f"{pick}: their page vs ours (MOCK)",
+                 ["What we check", f"{theirs[2]} (position {theirs[3]})", "deepdyve.com"],
+                 [["Keyword in page title", "Yes", "No"],
+                  ["Words visible without signing in", "2,400", "300"],
+                  ["Full paper readable for free", "Yes", "No"],
+                  ["Other sites linking to the page", "14", "0"],
+                  ["Links to it from our / their own pages", "35", "2"],
+                  ["Page load time", "1.8s", "3.1s"]])
+
+
+def growth_mock_tab():
+    """FAKE numbers, fixed seed. Search phrases are examples of the kind we would check."""
+    import random
+    rng = random.Random(41)
+    st.markdown(
+        '<div style="background:#7a1f1f;color:#fff;padding:14px 18px;border-radius:8px;font-weight:600;margin-bottom:14px">'
+        "MOCK DATA. Search volumes and positions on this page are FAKE. The search phrases are examples."
+        "</div>"
+        '<div class="page-title">Growth Opportunities (MOCK)</div>'
+        '<div class="page-sub">Where could search bring subscribers, not just page views?</div>'
+        '<div class="action-box"><div class="label">Why this page shows mock data</div>'
+        "<p>This is mock data to demonstrate two uses of competitor data beyond indexing: finding searches made by "
+        "people who need access to papers (possible subscribers), and choosing topics for the Daily Digest "
+        "based on search demand.</p></div>",
+        unsafe_allow_html=True,
+    )
+    phrases = ["sci hub alternatives", "access research papers without university", "read journal articles online",
+               "cheap access to scientific journals", "researchgate full text not available", "rent research articles"]
+    rows = []
+    for p in phrases:
+        ours = rng.choice([None, rng.randint(2, 30)])
+        action = ("Write a page for it" if ours is None else
+                  "Defend and improve sign-up path" if ours <= 5 else "Improve the existing page")
+        rows.append([p, f"{rng.randint(100, 8000):,}", ours or "Not ranking", rng.randint(1, 10), action])
+    simple_table("Searches from people who need access (MOCK)",
+                 ["Search", "Monthly searches", "Our position", "Best competitor position", "Next step"], rows)
+    simple_table("Daily Digest topic candidates (MOCK)",
+                 ["Topic", "Monthly searches", "Difficulty (0-100)", "Papers we hold"],
+                 [[f"mock topic {i}", f"{rng.randint(500, 20000):,}", rng.randint(10, 80), f"{rng.randint(20, 4000):,}"]
+                  for i in range(1, 9)])
+
+
 def coming_soon_tab(name: str, note: str = ""):
     st.markdown(f'<div class="page-title">{html.escape(name)}</div>', unsafe_allow_html=True)
     st.markdown(
@@ -1940,6 +2127,9 @@ REPORT_FUNCS = [
     url_churn_tab,
     dropped_vs_retained_tab,
     crawl_waste_tab,
+    sitemap_funnel_tab,
+    competitor_mock_tab,
+    growth_mock_tab,
 ]
 
 # A dropdown instead of st.tabs: the tab strip needs horizontal swiping to reach the
